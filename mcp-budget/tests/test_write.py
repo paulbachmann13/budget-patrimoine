@@ -221,4 +221,34 @@ server.confirmer_recategorisation(m5["code_confirmation"])
 rules = node("row", state["row"])["budget"]["rules"]
 assert [r["category"] for r in rules if r["match"] == "carrefour"] == ["Alimentation & restauration"], rules
 print("OK  catégories : aperçu, écriture, règle, nouvelle catégorie, garde-fous, conflit")
+# 13. suppression d'une opération bancaire : aperçu, écriture, garde-fous
+fresh(); lo = server.rechercher_operations(texte="loyer")["operations"][0]
+def _add_twin(d):
+    d["budget"]["transactions"].append({"id": "dup000000001", "date": lo["date"], "label": [x for x in node("row", state["row"])["budget"]["transactions"] if x["id"] == lo["id"]][0]["label"],
+                                        "amount": lo["montant"], "category": lo["categorie"], "manual": False})
+    return {}
+fresh(); vault.update(_add_twin)
+fresh(); rev0 = state["row"]["rev"]; nb0 = len(node("row", state["row"])["budget"]["transactions"])
+d1 = server.proposer_suppression_operation(["dup000000001"])
+assert d1["operations_a_supprimer"][0]["operation_identique_restante"] is True and "attention" not in d1["operations_a_supprimer"][0], d1
+assert state["row"]["rev"] == rev0, "l'aperçu ne doit rien écrire"
+r = server.confirmer_suppression_operation(d1["code_confirmation"]); assert r.get("operations_supprimees") == 1 and r.get("version") == rev0 + 1, r
+ids_now = [x["id"] for x in node("row", state["row"])["budget"]["transactions"]]
+assert "dup000000001" not in ids_now and lo["id"] in ids_now and len(ids_now) == nb0 - 1, "seul le doublon part"
+assert "erreur" in server.confirmer_suppression_operation(d1["code_confirmation"]), "un code ne sert qu'une fois"
+# opération unique : autorisée, mais avec un avertissement clair
+fresh(); d2 = server.proposer_suppression_operation([lo["id"]])
+assert d2["operations_a_supprimer"][0]["operation_identique_restante"] is False and "pas un doublon" in d2["operations_a_supprimer"][0]["attention"], d2
+# garde-fous : liste vide, inconnue, trop longue ; jamais par texte
+fresh(); assert "Indiquez" in server.proposer_suppression_operation([])["erreur"]
+fresh(); assert "inconnus" in server.proposer_suppression_operation(["inconnu"])["erreur"]
+many = [x["id"] for x in node("row", state["row"])["budget"]["transactions"]][:server.MAX_DELETE + 1]
+fresh(); assert "au maximum" in server.proposer_suppression_operation(many)["erreur"]
+# l'opération change entre l'aperçu et l'écriture : refusé, rien de supprimé
+fresh(); d3 = server.proposer_suppression_operation([lo["id"]])
+fresh(); rc = server.proposer_recategorisation("Courses bio", ids=[lo["id"]]); server.confirmer_recategorisation(rc["code_confirmation"])
+fresh(); nb1 = len(node("row", state["row"])["budget"]["transactions"])
+assert "changé ou disparu" in server.confirmer_suppression_operation(d3["code_confirmation"])["erreur"]
+assert len(node("row", state["row"])["budget"]["transactions"]) == nb1
+print("OK  suppression d'opération : aperçu, écriture, jumeau, avertissement, garde-fous, conflit")
 print("\nTous les tests passent.")

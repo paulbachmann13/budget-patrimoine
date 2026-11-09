@@ -988,7 +988,8 @@ def confirmer_import_csv(code_confirmation: str) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- catégories des opérations (budget)
 # Même effet que le menu « Catégorie » de l'appli : l'opération est marquée « choisie à la main » (manual) et, si on le
-# demande, une règle personnelle est retenue pour les prochains imports. Aucune suppression, aucun montant touché.
+# demande, une règle personnelle est retenue pour les prochains imports. Aucune suppression, aucun montant touché
+# (la suppression d'une opération a ses propres outils, plus bas).
 
 MAX_RECAT = 500
 CAT_KINDS = ("depense", "revenu", "aide", "neutre")
@@ -1155,6 +1156,104 @@ def confirmer_recategorisation(code_confirmation: str) -> dict[str, Any]:
         return {"erreur": str(e)}
     del _pending_cat[code_confirmation.strip()]
     return {**res, "message": "Modifié. L'appli le récupère à sa prochaine synchro (ouvrez-la ou attendez ~1 min)."}
+
+
+# --------------------------------------------------------------------------- suppression d'opérations bancaires (budget)
+# Seule suppression possible dans ce serveur, et seulement sur demande explicite de l'utilisateur (typiquement un doublon
+# d'import). Par identifiants uniquement (jamais par texte ni par période), 5 au maximum à la fois, budget seulement
+# (rien côté PEA). Comme le bouton × de l'appli, mais côté coffre : la fusion à trois de l'appli propage la suppression.
+
+MAX_DELETE = 5
+_pending_del: dict[str, dict[str, Any]] = {}
+
+
+def _tx_key(t: dict[str, Any]) -> tuple[str, str, float]:
+    return (t.get("date"), bank_csv.norm_label(t.get("label")), round(float(t.get("amount", 0)), 2))
+
+
+@mcp.tool()
+def proposer_suppression_operation(ids: list[str]) -> dict[str, Any]:
+    """PRÉPARE la suppression d'opérations bancaires du budget (rien n'est écrit). À n'utiliser QUE si l'utilisateur
+    demande explicitement de supprimer une opération précise (typiquement un doublon d'import). `ids` : identifiants
+    renvoyés par rechercher_operations, 5 au maximum à la fois (pas de filtre : jamais de suppression « par texte »).
+    Le budget seulement : les lignes du PEA ne sont pas concernées. Renvoie les opérations, si une opération identique
+    (même date, libellé, montant) restera, l'effet sur chaque mois, et un code à valider avec
+    confirmer_suppression_operation."""
+    try:
+        _need_cloud()
+        b = copy.deepcopy(vault.fetch().get("budget") or {})
+        txs = b.get("transactions") or []
+        wanted = list(dict.fromkeys(ids or []))
+        if not wanted:
+            raise DataError("Indiquez les identifiants des opérations à supprimer (voir rechercher_operations).")
+        if len(wanted) > MAX_DELETE:
+            raise DataError(f"{len(wanted)} opérations : {MAX_DELETE} au maximum à la fois, pour éviter toute erreur.")
+        by_id = {t.get("id"): t for t in txs}
+        missing = [i for i in wanted if i not in by_id]
+        if missing:
+            raise DataError(f"Identifiants inconnus : {missing[:5]}.")
+        picked = [by_id[i] for i in wanted]
+        gone = set(wanted)
+        left = [t for t in txs if t.get("id") not in gone]
+        left_keys = {_tx_key(t) for t in left}
+        before = {m: _summary(b, m) for m in sorted({t["date"][:7] for t in picked})[-6:]}
+        b["transactions"] = left
+        after = {m: _summary(b, m) for m in before}
+        snapshot = {t["id"]: {"date": t["date"], "label": t.get("label"), "amount": t["amount"], "category": t.get("category")}
+                    for t in picked}
+        code = secrets.token_hex(3)
+        for c in [c for c, p in _pending_del.items() if time.time() - p["ts"] > PENDING_TTL]:
+            del _pending_del[c]
+        _pending_del[code] = {"snap": snapshot, "ts": time.time()}
+        ops = []
+        for t in picked:
+            twin = _tx_key(t) in left_keys
+            ops.append({"id": t["id"], "date": t["date"], "libelle": str(t.get("label"))[:120], "montant": _r(t["amount"]),
+                        "categorie": t.get("category"), "operation_identique_restante": twin,
+                        **({} if twin else {"attention": "Aucune opération identique ne restera : ce n'est pas un doublon, "
+                                                         "la dépense ou le revenu disparaîtra du budget."})})
+        return {
+            "operations_a_supprimer": ops,
+            "effet_par_mois": {m: {"avant": before[m], "apres": after[m]} for m in before},
+            "code_confirmation": code,
+            "important": "RIEN n'est encore supprimé. Montrez ce récapitulatif à l'utilisateur et appelez "
+                         "confirmer_suppression_operation avec le code UNIQUEMENT après son accord explicite. "
+                         "La suppression est définitive (sauvegarde chiffrée du coffre avant écriture seulement).",
+        }
+    except (DataError, vault.VaultError) as e:
+        return {"erreur": str(e)}
+
+
+@mcp.tool()
+def confirmer_suppression_operation(code_confirmation: str) -> dict[str, Any]:
+    """SUPPRIME les opérations préparées par proposer_suppression_operation, après l'accord explicite de l'utilisateur.
+    Refusé si une opération a changé (date, libellé, montant, catégorie) ou disparu entre-temps. Sauvegarde chiffrée avant
+    écriture ; code valable 15 min."""
+    p = _pending_del.get((code_confirmation or "").strip())
+    if not p or time.time() - p["ts"] > PENDING_TTL:
+        return {"erreur": "Code inconnu ou expiré : refaites la proposition."}
+
+    def modify(data: dict[str, Any]) -> dict[str, Any]:
+        b = data.get("budget")
+        if b is None:
+            raise vault.VaultError("Aucune donnée budget dans le coffre.")
+        txs = b.get("transactions") or []
+        by_id = {t.get("id"): t for t in txs}
+        for i, was in p["snap"].items():
+            t = by_id.get(i)
+            if (t is None or t.get("date") != was["date"] or t.get("label") != was["label"]
+                    or t.get("amount") != was["amount"] or t.get("category") != was["category"]):
+                raise vault.VaultError("Une opération a changé ou disparu entre-temps : rien n'a été supprimé, refaites la proposition.")
+        b["transactions"] = [t for t in txs if t.get("id") not in p["snap"]]
+        return {"operations_supprimees": len(p["snap"]), "montant_total": _r(sum(float(v["amount"]) for v in p["snap"].values()))}
+
+    try:
+        _need_cloud()
+        res = vault.update(modify)
+    except (DataError, vault.VaultError) as e:
+        return {"erreur": str(e)}
+    del _pending_del[code_confirmation.strip()]
+    return {**res, "message": "Supprimé. L'appli le récupère à sa prochaine synchro (ouvrez-la ou attendez ~1 min)."}
 
 
 def main() -> None:
